@@ -30,6 +30,7 @@ import argparse
 import asyncio
 import base64
 import contextlib
+from functools import lru_cache
 import ipaddress
 import json
 import logging
@@ -41,7 +42,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import AsyncIterator, Iterable, Iterator, Literal, Optional, Sequence
+from typing import Iterable, Iterator, Literal, Optional, Sequence, TextIO
 from urllib.parse import unquote, urlsplit
 
 ENCODING = "utf-8"
@@ -120,6 +121,8 @@ class Settings:
 
 
 WorkItem = tuple[int, str] | None
+
+
 @dataclass(frozen=True, slots=True)
 class ResultItem:
     line_no: int
@@ -127,9 +130,6 @@ class ResultItem:
     parsed: bool
     proxy: Optional[ProxyEntry]
     reason: Optional[str]
-
-
-ResultQueueItem = ResultItem
 
 
 def setup_logging(verbose: bool) -> logging.Logger:
@@ -158,7 +158,8 @@ def iter_proxy_lines(path: Path) -> Iterator[tuple[int, str]]:
                     yield line_no, line
 
 
-def _atomic_text_writer(destination: Path):
+@contextlib.contextmanager
+def _atomic_text_writer(destination: Path) -> Iterator[TextIO]:
     destination.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
         prefix=f".{destination.name}.", suffix=".tmp", dir=destination.parent, text=True
@@ -168,16 +169,12 @@ def _atomic_text_writer(destination: Path):
             yield file
             file.flush()
             os.fsync(file.fileno())
+        # mkstemp creates a private file. Publish it only after it is complete:
+        # chmod after os.replace would briefly expose existing-file permissions.
         os.replace(tmp_name, destination)
-        # Output may contain proxy credentials; keep newly written files private.
-        with contextlib.suppress(OSError):
-            os.chmod(destination, 0o600)
     finally:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(tmp_name)
-
-
-_atomic_text_writer = contextlib.contextmanager(_atomic_text_writer)
 
 
 def write_json_atomic(data: dict[str, object], destination: Path) -> None:
@@ -229,12 +226,11 @@ def normalize_host(host: str) -> Optional[str]:
 
 
 class AsyncDNSCache:
-    """Caches completed lookups and coalesces concurrent lookups per host."""
+    """Coalesce concurrent lookups and cache results, even after waiter timeouts."""
 
     def __init__(self) -> None:
         self._cache: dict[str, bool] = {}
         self._inflight: dict[str, asyncio.Task[bool]] = {}
-        self._lock = asyncio.Lock()
 
     async def resolve(self, host: str, timeout: float) -> bool:
         try:
@@ -243,32 +239,39 @@ class AsyncDNSCache:
         except ValueError:
             pass
 
-        async with self._lock:
-            cached = self._cache.get(host)
-            if cached is not None:
-                return cached
-            task = self._inflight.get(host)
-            if task is None:
-                task = asyncio.create_task(asyncio.to_thread(self._resolve_blocking, host))
-                self._inflight[host] = task
+        cached = self._cache.get(host)
+        if cached is not None:
+            return cached
+
+        # All access to these dictionaries is on the event-loop thread, with no
+        # await between the check and insertion, so a lock is unnecessary.
+        task = self._inflight.get(host)
+        if task is None:
+            task = asyncio.create_task(asyncio.to_thread(self._resolve_blocking, host))
+            self._inflight[host] = task
+            task.add_done_callback(lambda completed, name=host: self._finish(name, completed))
 
         try:
-            result = await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+            return await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+        except asyncio.TimeoutError:
+            # Thread-based DNS cannot be forcibly interrupted. Its eventual result
+            # is cached by _finish even when every caller has already timed out.
+            return False
         except asyncio.CancelledError:
             raise
-        except asyncio.TimeoutError:
-            # getaddrinfo() runs in a thread and cannot be force-cancelled safely.
-            # Keep the shared lookup alive for other/future waiters, but do not let
-            # one pathological resolver stall this worker indefinitely.
-            return False
         except Exception:
-            result = False
+            return False
 
-        async with self._lock:
-            self._cache[host] = result
-            if self._inflight.get(host) is task:
-                self._inflight.pop(host, None)
-        return result
+    def _finish(self, host: str, task: asyncio.Task[bool]) -> None:
+        if self._inflight.get(host) is not task:
+            return
+        self._inflight.pop(host, None)
+        try:
+            self._cache[host] = task.result()
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            self._cache[host] = False
 
     @staticmethod
     def _resolve_blocking(host: str) -> bool:
@@ -283,7 +286,12 @@ def parse_port(raw: str) -> Optional[int]:
     raw = raw.strip()
     if not raw.isascii() or not raw.isdecimal():
         return None
-    port = int(raw)
+    # Accept leading zeros without attempting int() on an arbitrarily long
+    # digit string (which can raise on Python's integer digit limit).
+    digits = raw.lstrip("0")
+    if not digits or len(digits) > 5:
+        return None
+    port = int(digits)
     return port if 1 <= port <= 65535 else None
 
 
@@ -305,6 +313,7 @@ def make_proxy(scheme: str, host: str, raw_port: str | int,
     if (
         normalized_host is None
         or port is None
+        or not 1 <= port <= 65535
         or not username
         or not password
         or not credentials_are_safe(username, password)
@@ -382,11 +391,19 @@ async def close_writer(writer: asyncio.StreamWriter | None) -> None:
         await asyncio.wait_for(writer.wait_closed(), timeout=1.0)
 
 
-async def open_proxy_connection(proxy: ProxyEntry, timeout: float):
+@lru_cache(maxsize=1)
+def _proxy_ssl_context() -> ssl.SSLContext:
+    """Reuse the expensive default trust-store load across HTTPS checks."""
+    return ssl.create_default_context()
+
+
+async def open_proxy_connection(
+    proxy: ProxyEntry, timeout: float
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
     ssl_context = None
     server_hostname = None
     if proxy.scheme == "https":
-        ssl_context = ssl.create_default_context()
+        ssl_context = _proxy_ssl_context()
         server_hostname = proxy.host
 
     return await asyncio.wait_for(
@@ -455,9 +472,15 @@ async def check_http_proxy(proxy: ProxyEntry, target_host: str,
         writer.write(request)
         await asyncio.wait_for(writer.drain(), timeout)
         response = await read_http_headers(reader, timeout)
-        first_line = response.split(b"\r\n", 1)[0].decode("latin-1", "replace")
-        parts = first_line.split(" ", 2)
-        return len(parts) >= 2 and parts[1].isdigit() and 200 <= int(parts[1]) < 300
+        first_line = response.split(b"\r\n", 1)[0]
+        parts = first_line.split(None, 2)
+        return (
+            len(parts) >= 2
+            and parts[0] in (b"HTTP/1.0", b"HTTP/1.1")
+            and len(parts[1]) == 3
+            and parts[1].isdigit()
+            and 200 <= int(parts[1]) < 300
+        )
     except (OSError, asyncio.TimeoutError, ssl.SSLError, ValueError, asyncio.IncompleteReadError):
         return False
     finally:
@@ -493,7 +516,7 @@ async def check_socks5_proxy(proxy: ProxyEntry, target_host: str,
                 encoded_host = target_host.encode("idna")
             except UnicodeError:
                 return False
-            if len(encoded_host) > 255:
+            if not encoded_host or len(encoded_host) > 255:
                 return False
             address = b"\x03" + bytes([len(encoded_host)]) + encoded_host
         else:
@@ -502,7 +525,7 @@ async def check_socks5_proxy(proxy: ProxyEntry, target_host: str,
         writer.write(b"\x05\x01\x00" + address + target_port.to_bytes(2, "big"))
         await asyncio.wait_for(writer.drain(), timeout)
         head = await asyncio.wait_for(reader.readexactly(4), timeout)
-        if head[0] != 5 or head[1] != 0:
+        if head[:3] != b"\x05\x00\x00":
             return False
 
         atyp = head[3]
@@ -512,6 +535,8 @@ async def check_socks5_proxy(proxy: ProxyEntry, target_host: str,
             await asyncio.wait_for(reader.readexactly(16 + 2), timeout)
         elif atyp == 3:
             length = (await asyncio.wait_for(reader.readexactly(1), timeout))[0]
+            if length == 0:
+                return False
             await asyncio.wait_for(reader.readexactly(length + 2), timeout)
         else:
             return False
@@ -613,18 +638,18 @@ async def process_one(line_no: int, line: str, resolver: AsyncDNSCache,
 
 async def producer(lines: Iterable[tuple[int, str]], queue: asyncio.Queue[WorkItem],
                    workers: int, stats: Stats) -> None:
-    try:
-        for item in lines:
-            stats.total += 1
-            await queue.put(item)
-    finally:
-        # Always release workers even if reading the input fails part-way through.
-        for _ in range(workers):
-            await queue.put(None)
+    for item in lines:
+        stats.total += 1
+        await queue.put(item)
+    # Only emit sentinels on normal completion. On failure/cancellation the
+    # supervisor cancels the workers; blocked sentinel puts would deadlock if
+    # no workers remained to consume from a full queue.
+    for _ in range(workers):
+        await queue.put(None)
 
 
 async def worker(work_queue: asyncio.Queue[WorkItem],
-                 result_queue: asyncio.Queue[ResultQueueItem],
+                 result_queue: asyncio.Queue[ResultItem],
                  resolver: AsyncDNSCache, settings: Settings) -> None:
     while True:
         item = await work_queue.get()
@@ -637,33 +662,19 @@ async def worker(work_queue: asyncio.Queue[WorkItem],
             work_queue.task_done()
 
 
-def dedupe_proxies(candidates: list[tuple[int, ProxyEntry]], mode: DedupeMode,
-                   preserve_order: bool) -> tuple[list[ProxyEntry], int]:
-    seen: set[tuple[object, ...]] = set()
-    unique: list[tuple[int, ProxyEntry]] = []
-    duplicates = 0
-
-    for line_no, proxy in sorted(candidates, key=lambda item: item[0]):
-        key = proxy.dedupe_key(mode)
-        if key in seen:
-            duplicates += 1
-        else:
-            seen.add(key)
-            unique.append((line_no, proxy))
-
-    if not preserve_order:
-        unique.sort(key=lambda item: item[1].sort_key())
-    return [proxy for _, proxy in unique], duplicates
-
-
 async def generate_config(lines: Iterable[tuple[int, str]], logger: logging.Logger, *,
                           settings: Settings, concurrency: int, queue_size: int,
                           dedupe_mode: DedupeMode, preserve_order: bool,
-                          progress_every: int) -> tuple[dict[str, object], Stats, list[RejectedLine]]:
+                          progress_every: int,
+                          collect_rejected: bool = True) -> tuple[dict[str, object], Stats, list[RejectedLine]]:
+    """Validate in parallel while keeping input-order deduplication deterministic."""
+    if concurrency < 1 or queue_size < 1:
+        raise ValueError("concurrency and queue_size must be positive")
+
     stats = Stats()
     resolver = AsyncDNSCache()
     work_queue: asyncio.Queue[WorkItem] = asyncio.Queue(queue_size)
-    result_queue: asyncio.Queue[ResultQueueItem] = asyncio.Queue(queue_size)
+    result_queue: asyncio.Queue[ResultItem] = asyncio.Queue(queue_size)
 
     producer_task = asyncio.create_task(
         producer(lines, work_queue, concurrency, stats), name="producer"
@@ -675,94 +686,95 @@ async def generate_config(lines: Iterable[tuple[int, str]], logger: logging.Logg
         )
         for index in range(concurrency)
     ]
+    # A single completion future detects any failed worker immediately. Unlike
+    # scanning every worker after each result, this scales with the result count.
+    pipeline = asyncio.gather(producer_task, *workers)
 
-    candidates: list[tuple[int, ProxyEntry]] = []
+    # Process results as they arrive. Their order is not guaranteed; retain the
+    # earliest occurrence of each key so endpoint deduplication is deterministic.
+    unique: dict[tuple[object, ...], tuple[int, ProxyEntry]] = {}
     rejected: list[RejectedLine] = []
     processed = 0
+    passed = 0
+
+    def record(item: ResultItem) -> None:
+        nonlocal processed, passed
+        processed += 1
+        if item.parsed:
+            stats.parsed += 1
+        if item.proxy is not None:
+            passed += 1
+            key = item.proxy.dedupe_key(dedupe_mode)
+            previous = unique.get(key)
+            if previous is None:
+                unique[key] = (item.line_no, item.proxy)
+            else:
+                stats.duplicates += 1
+                if item.line_no < previous[0]:
+                    unique[key] = (item.line_no, item.proxy)
+        else:
+            stats.invalid += 1
+            if collect_rejected:
+                rejected.append(RejectedLine(item.line_no, item.reason or "unknown", item.line))
+            if item.reason == "dns":
+                stats.dns_failed += 1
+            elif item.reason == "tcp":
+                stats.tcp_failed += 1
+            elif item.reason == "proxy":
+                stats.proxy_failed += 1
+
+        if progress_every > 0 and processed % progress_every == 0:
+            logger.info(
+                "Processed %d lines (%d passed validation so far)",
+                processed, passed,
+            )
 
     try:
-        # Consume results while either input production or workers are still active.
-        # A timeout-free asyncio.wait avoids sentinel deadlocks during cancellation.
         while True:
-            if producer_task.done() and all(task.done() for task in workers):
-                while not result_queue.empty():
-                    item = result_queue.get_nowait()
-                    try:
-                        processed += 1
-                        if item.parsed:
-                            stats.parsed += 1
-                        if item.proxy is not None:
-                            candidates.append((item.line_no, item.proxy))
-                        else:
-                            stats.invalid += 1
-                            rejected.append(RejectedLine(item.line_no, item.reason or "unknown", item.line))
-                            if item.reason == "dns":
-                                stats.dns_failed += 1
-                            elif item.reason == "tcp":
-                                stats.tcp_failed += 1
-                            elif item.reason == "proxy":
-                                stats.proxy_failed += 1
-                    finally:
-                        result_queue.task_done()
-                break
-
-            get_task = asyncio.create_task(result_queue.get())
-            watched: set[asyncio.Task[object]] = {get_task}
-            if not producer_task.done():
-                watched.add(producer_task)  # type: ignore[arg-type]
-            watched.update(task for task in workers if not task.done())  # type: ignore[arg-type]
-            done, _ = await asyncio.wait(watched, return_when=asyncio.FIRST_COMPLETED)
-
-            if get_task in done:
-                item = get_task.result()
-                try:
-                    processed += 1
-                    if item.parsed:
-                        stats.parsed += 1
-                    if item.proxy is not None:
-                        candidates.append((item.line_no, item.proxy))
-                    else:
-                        stats.invalid += 1
-                        rejected.append(RejectedLine(item.line_no, item.reason or "unknown", item.line))
-                        if item.reason == "dns":
-                            stats.dns_failed += 1
-                        elif item.reason == "tcp":
-                            stats.tcp_failed += 1
-                        elif item.reason == "proxy":
-                            stats.proxy_failed += 1
-
-                    if progress_every > 0 and processed % progress_every == 0:
-                        logger.info(
-                            "Processed %d lines (%d passed validation so far)",
-                            processed, len(candidates),
-                        )
-                finally:
-                    result_queue.task_done()
+            if pipeline.done():
+                # Raise worker/producer failures even if no further results arrive.
+                pipeline.result()
+                if result_queue.empty():
+                    break
+                item = result_queue.get_nowait()
             else:
-                get_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await get_task
+                get_task = asyncio.create_task(result_queue.get())
+                try:
+                    completed, _ = await asyncio.wait(
+                        (get_task, pipeline), return_when=asyncio.FIRST_COMPLETED
+                    )
+                except BaseException:
+                    get_task.cancel()
+                    await asyncio.gather(get_task, return_exceptions=True)
+                    raise
 
-            # Propagate producer/worker exceptions immediately instead of hanging.
-            if producer_task.done() and not producer_task.cancelled():
-                exc = producer_task.exception()
-                if exc is not None:
-                    raise exc
-            for task in workers:
-                if task.done() and not task.cancelled():
-                    exc = task.exception()
-                    if exc is not None:
-                        raise exc
+                if get_task in completed:
+                    item = get_task.result()
+                else:
+                    # If pipeline finished while a get was pending, cancel that
+                    # get before draining the queue in the next iteration.
+                    get_task.cancel()
+                    try:
+                        item = await get_task
+                    except asyncio.CancelledError:
+                        continue
 
-        await producer_task
+            try:
+                record(item)
+            finally:
+                result_queue.task_done()
+
+        await pipeline
         await work_queue.join()
-        await asyncio.gather(*workers)
         await result_queue.join()
     except BaseException:
         producer_task.cancel()
         for task in workers:
             task.cancel()
         await asyncio.gather(producer_task, *workers, return_exceptions=True)
+        # Retrieve the aggregate's failure to avoid an unobserved-future warning.
+        if pipeline.done() and not pipeline.cancelled():
+            pipeline.exception()
         raise
 
     if processed != stats.total:
@@ -770,7 +782,12 @@ async def generate_config(lines: Iterable[tuple[int, str]], logger: logging.Logg
             f"internal pipeline mismatch: produced={stats.total}, processed={processed}"
         )
 
-    proxies, stats.duplicates = dedupe_proxies(candidates, dedupe_mode, preserve_order)
+    ordered = list(unique.values())
+    if preserve_order:
+        ordered.sort(key=lambda item: item[0])
+    else:
+        ordered.sort(key=lambda item: item[1].sort_key())
+    proxies = [proxy for _, proxy in ordered]
     stats.valid = len(proxies)
 
     logger.info(
@@ -932,6 +949,7 @@ async def async_main() -> int:
             dedupe_mode=args.dedupe,
             preserve_order=args.preserve_order,
             progress_every=args.progress_every,
+            collect_rejected=args.rejected is not None,
         )
         if stats.valid == 0:
             logger.warning("No valid proxies found; writing static profiles only")
