@@ -147,15 +147,32 @@ def setup_logging(verbose: bool) -> logging.Logger:
 
 
 def iter_proxy_lines(path: Path) -> Iterator[tuple[int, str]]:
+    """Yield nonempty records without loading an arbitrarily long line.
+
+    The reader bounds memory even if an input contains a multi-gigabyte line.
+    Long records are represented by at most MAX_INPUT_LINE + 1 characters;
+    process_one reports them as line_too_long.
+    """
+    read_size = MAX_INPUT_LINE + 2
     with path.open("r", encoding=ENCODING, errors="replace") as file:
-        for line_no, raw_line in enumerate(file, 1):
-            line = raw_line.strip().lstrip("\ufeff")
-            if line and not line.startswith("#"):
-                if len(line) > MAX_INPUT_LINE:
-                    # Keep processing deterministic and avoid pathological input records.
-                    yield line_no, line[:MAX_INPUT_LINE + 1]
-                else:
-                    yield line_no, line
+        line_no = 0
+        while raw := file.readline(read_size):
+            line_no += 1
+            overlong = len(raw) == read_size and not raw.endswith("\n")
+            if overlong:
+                # Consume the rest of this *logical* line before reading another.
+                while chunk := file.readline(read_size):
+                    if chunk.endswith("\n"):
+                        break
+
+            line = raw.strip().lstrip("\ufeff")
+            if not line or line.startswith("#"):
+                continue
+            if overlong and len(line) <= MAX_INPUT_LINE:
+                # The first chunk may end in whitespace. Do not accidentally
+                # accept a truncated record as a valid proxy.
+                line += " " * (MAX_INPUT_LINE + 1 - len(line))
+            yield line_no, line[:MAX_INPUT_LINE + 1]
 
 
 @contextlib.contextmanager
@@ -165,7 +182,13 @@ def _atomic_text_writer(destination: Path) -> Iterator[TextIO]:
         prefix=f".{destination.name}.", suffix=".tmp", dir=destination.parent, text=True
     )
     try:
-        with os.fdopen(fd, "w", encoding=ENCODING, newline="\n") as file:
+        try:
+            file = os.fdopen(fd, "w", encoding=ENCODING, newline="\n")
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            raise
+        with file:
             yield file
             file.flush()
             os.fsync(file.fileno())
@@ -311,13 +334,24 @@ def make_proxy(scheme: str, host: str, raw_port: str | int,
     password = unquote(password.strip())
 
     if (
-        normalized_host is None
+        scheme not in SUPPORTED_SCHEMES
+        or normalized_host is None
         or port is None
         or not 1 <= port <= 65535
         or not username
         or not password
         or not credentials_are_safe(username, password)
     ):
+        return None
+    if scheme in {"http", "https"} and ":" in username:
+        # Basic authentication splits user-id and password at the first colon.
+        return None
+    if scheme == "socks5" and (
+        len(username.encode(ENCODING)) > 255
+        or len(password.encode(ENCODING)) > 255
+    ):
+        # RFC 1929 uses one-byte username/password lengths. Fail before
+        # starting a connection that cannot authenticate successfully.
         return None
     return ProxyEntry(scheme, normalized_host, port, username, password)
 
@@ -386,8 +420,8 @@ async def close_writer(writer: asyncio.StreamWriter | None) -> None:
     """Best-effort stream shutdown that never masks the original network result."""
     if writer is None:
         return
-    writer.close()
     with contextlib.suppress(OSError, asyncio.TimeoutError, ConnectionError):
+        writer.close()
         await asyncio.wait_for(writer.wait_closed(), timeout=1.0)
 
 
@@ -489,6 +523,12 @@ async def check_http_proxy(proxy: ProxyEntry, target_host: str,
 
 async def check_socks5_proxy(proxy: ProxyEntry, target_host: str,
                              target_port: int, timeout: float) -> bool:
+    # This check is also needed for externally constructed ProxyEntry values.
+    username = proxy.username.encode(ENCODING)
+    password = proxy.password.encode(ENCODING)
+    if not 1 <= len(username) <= 255 or not 1 <= len(password) <= 255:
+        return False
+
     writer: asyncio.StreamWriter | None = None
     try:
         reader, writer = await open_proxy_connection(proxy, timeout)
@@ -499,10 +539,6 @@ async def check_socks5_proxy(proxy: ProxyEntry, target_host: str,
         if await asyncio.wait_for(reader.readexactly(2), timeout) != b"\x05\x02":
             return False
 
-        username = proxy.username.encode(ENCODING)
-        password = proxy.password.encode(ENCODING)
-        if len(username) > 255 or len(password) > 255:
-            return False
         writer.write(b"\x01" + bytes([len(username)]) + username + bytes([len(password)]) + password)
         await asyncio.wait_for(writer.drain(), timeout)
         auth_reply = await asyncio.wait_for(reader.readexactly(2), timeout)
