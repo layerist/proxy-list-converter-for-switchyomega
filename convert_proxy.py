@@ -16,12 +16,12 @@ Accepted formats:
 Important features:
 - IPv4, unscoped IPv6 and IDN host support.
 - Passwords containing ':' are supported.
-- URL-encoded credentials are decoded.
+- URL-encoded credentials are decoded; URL syntax takes precedence when ambiguous.
 - Bounded producer/worker queues with deadlock-safe cancellation and failure propagation.
-- Coalescing DNS cache with bounded outstanding lookups.
+- Coalescing, size-bounded DNS cache and bounded outstanding lookups.
 - Optional real proxy handshake check, including authentication.
 - Atomic output writes.
-- Optional rejected-line report with precise failure reasons.
+- Optional rejected-line report with failure reasons (trimmed/truncated input).
 - Accurate parse/network statistics and safer HTTP header limits.
 """
 
@@ -31,7 +31,6 @@ import argparse
 import asyncio
 import base64
 import contextlib
-from functools import lru_cache
 import ipaddress
 import json
 import logging
@@ -41,7 +40,9 @@ import socket
 import ssl
 import tempfile
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Iterable, Iterator, Literal, Optional, Sequence, TextIO
 from urllib.parse import unquote, urlsplit
@@ -71,6 +72,8 @@ DEFAULT_CHECK_TARGET = "example.com:443"
 MAX_HTTP_RESPONSE = 16 * 1024
 HTTP_READ_CHUNK = 2048
 MAX_INPUT_LINE = 64 * 1024
+MAX_DNS_CACHE_ENTRIES = 65_536
+IDNA_DOT_TRANSLATION = str.maketrans("。．｡", "...")
 
 DedupeMode = Literal["full", "endpoint"]
 CheckMode = Literal["none", "tcp", "proxy"]
@@ -81,7 +84,7 @@ class ProxyEntry:
     scheme: str
     host: str
     port: int
-    username: str
+    username: str = field(repr=False)
     password: str = field(repr=False)
 
     def dedupe_key(self, mode: DedupeMode) -> tuple[object, ...]:
@@ -237,12 +240,12 @@ def normalize_host(host: str) -> Optional[str]:
     if any(ch in host for ch in "/:@[]"):
         return None
 
-    host = host.removesuffix(".").lower()
+    host = host.translate(IDNA_DOT_TRANSLATION).removesuffix(".").lower()
     if not host:
         return None
 
     try:
-        ascii_host = host.encode("idna").decode("ascii")
+        ascii_host = host.encode("idna").decode("ascii").lower()
     except UnicodeError:
         return None
 
@@ -261,16 +264,21 @@ def normalize_host(host: str) -> Optional[str]:
 
 
 class AsyncDNSCache:
-    """Coalesce concurrent lookups and cache results, even after waiter timeouts."""
+    """Coalesce lookups, bound outstanding jobs and retain recent DNS results."""
 
     def __init__(self, max_pending: int = DEFAULT_CONCURRENCY) -> None:
         if max_pending < 1:
             raise ValueError("max_pending must be positive")
-        self._cache: dict[str, bool] = {}
+        self._cache: OrderedDict[str, bool] = OrderedDict()
         self._inflight: dict[str, asyncio.Task[bool]] = {}
-        # Timed-out callers leave their DNS lookup running. Bound outstanding
-        # submissions so slow DNS cannot create an unlimited executor backlog.
-        self._slots = asyncio.Semaphore(max_pending)
+        self._max_pending = max_pending
+        self._changed = asyncio.Event()
+
+    def _notify_changed(self) -> None:
+        # Swap the event before waking waiters so nobody misses a change.
+        previous = self._changed
+        self._changed = asyncio.Event()
+        previous.set()
 
     async def resolve(self, host: str, timeout: float) -> bool:
         try:
@@ -279,55 +287,68 @@ class AsyncDNSCache:
         except ValueError:
             pass
 
-        deadline = asyncio.get_running_loop().time() + timeout
-        cached = self._cache.get(host)
-        if cached is not None:
-            return cached
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while True:
+            if host in self._cache:
+                self._cache.move_to_end(host)
+                return self._cache[host]
 
-        try:
-            task = self._inflight.get(host)
-            if task is None:
-                await asyncio.wait_for(self._slots.acquire(), timeout=timeout)
-                # Another waiter may have started or finished this lookup
-                # while we were waiting for a submission slot.
-                cached = self._cache.get(host)
-                if cached is not None:
-                    self._slots.release()
-                    return cached
-                task = self._inflight.get(host)
-                if task is None:
-                    task = asyncio.create_task(asyncio.to_thread(self._resolve_blocking, host))
-                    self._inflight[host] = task
-                    task.add_done_callback(lambda completed, name=host: self._finish(name, completed))
-                else:
-                    self._slots.release()
-
-            remaining = deadline - asyncio.get_running_loop().time()
+            remaining = deadline - loop.time()
             if remaining <= 0:
                 return False
-            return await asyncio.wait_for(asyncio.shield(task), timeout=remaining)
-        except asyncio.TimeoutError:
-            return False
-        except OSError:
-            return False
+
+            task = self._inflight.get(host)
+            if task is None and len(self._inflight) < self._max_pending:
+                task = asyncio.create_task(asyncio.to_thread(self._resolve_blocking, host))
+                self._inflight[host] = task
+                task.add_done_callback(lambda completed, name=host: self._finish(name, completed))
+                self._notify_changed()
+
+            if task is not None:
+                # A timed-out or cancelled waiter must not cancel the shared
+                # lookup, which may still be needed by another worker.
+                done, _ = await asyncio.wait((task,), timeout=remaining)
+                if not done:
+                    return False
+                try:
+                    return task.result()
+                except OSError:
+                    return False
+
+            # Pending slots are full. Wake on both completion and submission
+            # so callers can join a newly started lookup for their own host
+            # without having to obtain a separate submission slot.
+            try:
+                await asyncio.wait_for(self._changed.wait(), timeout=remaining)
+            except asyncio.TimeoutError:
+                return False
 
     def _finish(self, host: str, task: asyncio.Task[bool]) -> None:
         if self._inflight.get(host) is not task:
             return
         self._inflight.pop(host)
-        self._slots.release()
         try:
-            self._cache[host] = task.result()
+            result = task.result()
         except asyncio.CancelledError:
-            pass
+            return
+        except OSError:
+            result = False
         except Exception:
-            self._cache[host] = False
+            # Unexpected implementation failures should propagate to active
+            # callers rather than being cached as ordinary DNS failures.
+            return
+        finally:
+            self._notify_changed()
+        self._cache[host] = result
+        self._cache.move_to_end(host)
+        if len(self._cache) > MAX_DNS_CACHE_ENTRIES:
+            self._cache.popitem(last=False)
 
     @staticmethod
     def _resolve_blocking(host: str) -> bool:
         try:
-            socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
-            return True
+            return bool(socket.getaddrinfo(host, None, type=socket.SOCK_STREAM))
         except OSError:
             return False
 
@@ -360,8 +381,6 @@ def make_proxy(scheme: str, host: str, raw_port: str | int,
     try:
         username = unquote(username.strip(), errors="strict")
         password = unquote(password.strip(), errors="strict")
-        username_bytes = username.encode(ENCODING)
-        password_bytes = password.encode(ENCODING)
     except UnicodeError:
         return None
 
@@ -379,8 +398,8 @@ def make_proxy(scheme: str, host: str, raw_port: str | int,
         # Basic authentication splits user-id and password at the first colon.
         return None
     if scheme == "socks5" and (
-        len(username_bytes) > 255
-        or len(password_bytes) > 255
+        len(username.encode(ENCODING)) > 255
+        or len(password.encode(ENCODING)) > 255
     ):
         # RFC 1929 uses one-byte username/password lengths. Fail before
         # starting a connection that cannot authenticate successfully.
@@ -399,15 +418,30 @@ def parse_standard_url(line: str) -> Optional[ProxyEntry]:
         parsed = urlsplit(line)
         scheme = parsed.scheme.lower()
         host = parsed.hostname
-        port = parsed.port
     except ValueError:
         return None
 
-    if scheme not in SUPPORTED_SCHEMES or not host or port is None:
+    if scheme not in SUPPORTED_SCHEMES or not host:
         return None
     if parsed.query or parsed.fragment or parsed.path not in ("", "/"):
         return None
-    return make_proxy(scheme, host, port, parsed.username or "", parsed.password or "")
+
+    # Check the literal authority as well as urllib's parsed hostname. This
+    # rejects trailing junk after a bracketed IPv6 address on Python versions
+    # whose urlsplit accepts it, and avoids int() on huge zero-padded ports.
+    authority = parsed.netloc.rsplit("@", 1)[-1]
+    if authority.startswith("["):
+        end = authority.find("]")
+        if end < 0 or not authority[end + 1:].startswith(":") or ":" not in host:
+            return None
+        raw_port = authority[end + 2:]
+    else:
+        if authority.count(":") != 1:
+            return None
+        _, raw_port = authority.rsplit(":", 1)
+    if not raw_port.isascii() or not raw_port.isdecimal():
+        return None
+    return make_proxy(scheme, host, raw_port, parsed.username or "", parsed.password or "")
 
 
 def parse_legacy_proxy(line: str) -> Optional[ProxyEntry]:
@@ -439,6 +473,9 @@ def parse_legacy_proxy(line: str) -> Optional[ProxyEntry]:
 def parse_proxy(line: str) -> Optional[ProxyEntry]:
     if not credentials_are_safe(line, ""):
         return None
+    # The formats can overlap when raw passwords contain @ and :. Preserve
+    # URL precedence for backward compatibility; percent-encode ambiguous
+    # credentials in legacy records to make their interpretation explicit.
     return parse_standard_url(line) or parse_legacy_proxy(line)
 
 
@@ -463,9 +500,14 @@ async def close_writer(writer: asyncio.StreamWriter | None) -> None:
     """Best-effort stream shutdown that never masks the original network result."""
     if writer is None:
         return
-    with contextlib.suppress(OSError, asyncio.TimeoutError, ConnectionError):
+    try:
         writer.close()
         await asyncio.wait_for(writer.wait_closed(), timeout=1.0)
+    except (OSError, asyncio.TimeoutError, asyncio.CancelledError) as exc:
+        with contextlib.suppress(OSError):
+            writer.transport.abort()
+        if isinstance(exc, asyncio.CancelledError):
+            raise
 
 
 @lru_cache(maxsize=1)
@@ -489,6 +531,7 @@ async def open_proxy_connection(
             proxy.port,
             ssl=ssl_context,
             server_hostname=server_hostname,
+            happy_eyeballs_delay=0.25,
         ),
         timeout=timeout,
     )
@@ -499,35 +542,55 @@ async def check_tcp(proxy: ProxyEntry, timeout: float) -> bool:
     try:
         _, writer = await open_proxy_connection(proxy, timeout, use_tls=False)
         return True
-    except (OSError, asyncio.TimeoutError, ssl.SSLError):
+    except (OSError, asyncio.TimeoutError):
         return False
     finally:
         await close_writer(writer)
 
 
+def http_status_code(header: bytes) -> int:
+    first_line = header.split(b"\r\n", 1)[0]
+    parts = first_line.split(None, 2)
+    if (
+        len(parts) < 2
+        or parts[0] not in (b"HTTP/1.0", b"HTTP/1.1")
+        or len(parts[1]) != 3
+        or not parts[1].isdigit()
+    ):
+        raise ValueError("invalid HTTP status line")
+    return int(parts[1])
+
+
 async def read_http_headers(reader: asyncio.StreamReader, timeout: float) -> bytes:
-    """Read only the HTTP header block, enforcing a hard byte limit while reading."""
+    """Read the final header block, bounding total interim/final header bytes."""
     deadline = asyncio.get_running_loop().time() + timeout
     data = bytearray()
+    consumed = 0
 
-    while b"\r\n\r\n" not in data:
-        if len(data) >= MAX_HTTP_RESPONSE:
+    while True:
+        end = data.find(b"\r\n\r\n")
+        if end >= 0:
+            end += 4
+            header = bytes(data[:end])
+            status = http_status_code(header)
+            # Ignore informational replies, but not a protocol switch.
+            if not 100 <= status < 200 or status == 101:
+                return header
+            del data[:end]
+            consumed += end
+            continue
+
+        budget = MAX_HTTP_RESPONSE - consumed - len(data)
+        if budget <= 0:
             raise ValueError("oversized HTTP response")
-
         remaining = deadline - asyncio.get_running_loop().time()
         if remaining <= 0:
             raise asyncio.TimeoutError
 
-        chunk = await asyncio.wait_for(
-            reader.read(min(HTTP_READ_CHUNK, MAX_HTTP_RESPONSE - len(data))),
-            remaining,
-        )
+        chunk = await asyncio.wait_for(reader.read(min(HTTP_READ_CHUNK, budget)), remaining)
         if not chunk:
             raise asyncio.IncompleteReadError(bytes(data), None)
         data.extend(chunk)
-
-    header_end = data.find(b"\r\n\r\n") + 4
-    return bytes(data[:header_end])
 
 
 async def check_http_proxy(proxy: ProxyEntry, target_host: str,
@@ -549,16 +612,8 @@ async def check_http_proxy(proxy: ProxyEntry, target_host: str,
         writer.write(request)
         await asyncio.wait_for(writer.drain(), timeout)
         response = await read_http_headers(reader, timeout)
-        first_line = response.split(b"\r\n", 1)[0]
-        parts = first_line.split(None, 2)
-        return (
-            len(parts) >= 2
-            and parts[0] in (b"HTTP/1.0", b"HTTP/1.1")
-            and len(parts[1]) == 3
-            and parts[1].isdigit()
-            and 200 <= int(parts[1]) < 300
-        )
-    except (OSError, asyncio.TimeoutError, ssl.SSLError, ValueError, asyncio.IncompleteReadError):
+        return 200 <= http_status_code(response) < 300
+    except (OSError, asyncio.TimeoutError, ValueError, asyncio.IncompleteReadError):
         return False
     finally:
         await close_writer(writer)
@@ -567,9 +622,13 @@ async def check_http_proxy(proxy: ProxyEntry, target_host: str,
 async def check_socks5_proxy(proxy: ProxyEntry, target_host: str,
                              target_port: int, timeout: float) -> bool:
     # This check is also needed for externally constructed ProxyEntry values.
+    if not credentials_are_safe(proxy.username, proxy.password):
+        return False
     username = proxy.username.encode(ENCODING)
     password = proxy.password.encode(ENCODING)
     if not 1 <= len(username) <= 255 or not 1 <= len(password) <= 255:
+        return False
+    if not 1 <= target_port <= 65535:
         return False
 
     writer: asyncio.StreamWriter | None = None
@@ -620,7 +679,7 @@ async def check_socks5_proxy(proxy: ProxyEntry, target_host: str,
         else:
             return False
         return True
-    except (OSError, asyncio.TimeoutError, ssl.SSLError, asyncio.IncompleteReadError):
+    except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError):
         return False
     finally:
         await close_writer(writer)
@@ -635,9 +694,11 @@ async def check_proxy(proxy: ProxyEntry, settings: Settings) -> bool:
         return await check_http_proxy(
             proxy, settings.check_host, settings.check_port, settings.timeout
         )
-    return await check_socks5_proxy(
-        proxy, settings.check_host, settings.check_port, settings.timeout
-    )
+    if proxy.scheme == "socks5":
+        return await check_socks5_proxy(
+            proxy, settings.check_host, settings.check_port, settings.timeout
+        )
+    return False
 
 
 def build_bypass_list() -> list[dict[str, str]]:
@@ -989,7 +1050,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--rejected", type=Path,
-        help="Write rejected lines (may contain credentials): line_number<TAB>reason<TAB>original_line",
+        help="Write rejected lines (may contain credentials): line_number<TAB>reason<TAB>input_line (trimmed; oversized lines truncated)",
     )
     parser.add_argument(
         "--progress-every", type=non_negative_int, default=DEFAULT_PROGRESS_EVERY,
@@ -1036,16 +1097,17 @@ async def async_main() -> int:
     started = time.perf_counter()
 
     try:
-        config, stats, rejected = await generate_config(
-            iter_proxy_lines(args.input), logger,
-            settings=settings,
-            concurrency=args.concurrency,
-            queue_size=queue_size,
-            dedupe_mode=args.dedupe,
-            preserve_order=args.preserve_order,
-            progress_every=args.progress_every,
-            collect_rejected=args.rejected is not None,
-        )
+        with contextlib.closing(iter_proxy_lines(args.input)) as lines:
+            config, stats, rejected = await generate_config(
+                lines, logger,
+                settings=settings,
+                concurrency=args.concurrency,
+                queue_size=queue_size,
+                dedupe_mode=args.dedupe,
+                preserve_order=args.preserve_order,
+                progress_every=args.progress_every,
+                collect_rejected=args.rejected is not None,
+            )
         if stats.valid == 0:
             logger.warning("No valid proxies found; writing static profiles only")
         write_json_atomic(config, args.output)
